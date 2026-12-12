@@ -25,10 +25,10 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ap-south-1
 
-      - name: Get AWS Details
+      - name: Find EC2 and ECR
         run: |
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          echo "ECR_REGISTRY=$ACCOUNT_ID.dkr.ecr.ap-south-1.amazonaws.com" >> $GITHUB_ENV
+          echo "ECR_REGISTRY=$ACCOUNT_ID.dkr.ecr.ap-south-1.amazonaws.com" >> "$GITHUB_ENV"
 
           INSTANCE_ID=$(aws ec2 describe-instances \
             --region ap-south-1 \
@@ -38,11 +38,11 @@ jobs:
             --output text | awk '{print $1}')
 
           if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "None" ]; then
-            echo "EC2 instance not found. Check EC2 tag and region."
+            echo "EC2 instance not found"
             exit 1
           fi
 
-          echo "EC2_INSTANCE_ID=$INSTANCE_ID" >> $GITHUB_ENV
+          echo "INSTANCE_ID=$INSTANCE_ID" >> "$GITHUB_ENV"
           echo "Found EC2: $INSTANCE_ID"
 
       - name: Login to Amazon ECR
@@ -51,46 +51,54 @@ jobs:
       - name: Build and Push Docker Image
         run: |
           IMAGE="$ECR_REGISTRY/nexora-website:$GITHUB_SHA"
-
           docker build -t "$IMAGE" .
           docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
-          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
-
-      - name: Check EC2 SSM Status
+      - name: Check SSM Connection
         run: |
           for i in {1..30}; do
             STATUS=$(aws ssm describe-instance-information \
               --region ap-south-1 \
-              --filters "Key=InstanceIds,Values=$EC2_INSTANCE_ID" \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
               --query "InstanceInformationList[0].PingStatus" \
               --output text)
 
             echo "SSM Status: $STATUS"
 
             if [ "$STATUS" = "Online" ]; then
-              exit 0
+              break
             fi
 
             sleep 10
           done
 
-          echo "EC2 is not connected to SSM."
-          exit 1
+          if [ "$STATUS" != "Online" ]; then
+            echo "EC2 is not connected to SSM"
+            exit 1
+          fi
 
       - name: Deploy to EC2
         run: |
+          COMMANDS=$(jq -n \
+            --arg registry "$ECR_REGISTRY" \
+            --arg image "$IMAGE" \
+            '[
+              "set -e",
+              "apt-get update -y",
+              "apt-get install -y docker.io awscli",
+              "systemctl enable --now docker",
+              ("aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin " + $registry),
+              ("docker pull " + $image),
+              "docker rm -f nexora-site || true",
+              ("docker run -d --name nexora-site --restart unless-stopped -p 80:80 " + $image)
+            ]')
+
           COMMAND_ID=$(aws ssm send-command \
             --region ap-south-1 \
-            --instance-ids "$EC2_INSTANCE_ID" \
+            --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
-            --parameters "commands=[
-              'set -e',
-              'aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin $ECR_REGISTRY',
-              'docker pull $IMAGE',
-              'docker rm -f nexora-site || true',
-              'docker run -d --name nexora-site --restart unless-stopped -p 80:80 $IMAGE'
-            ]" \
+            --parameters "{\"commands\":$COMMANDS}" \
             --query "Command.CommandId" \
             --output text)
 
@@ -100,7 +108,7 @@ jobs:
             STATUS=$(aws ssm get-command-invocation \
               --region ap-south-1 \
               --command-id "$COMMAND_ID" \
-              --instance-id "$EC2_INSTANCE_ID" \
+              --instance-id "$INSTANCE_ID" \
               --query "Status" \
               --output text 2>/dev/null || true)
 
@@ -115,12 +123,12 @@ jobs:
               aws ssm get-command-invocation \
                 --region ap-south-1 \
                 --command-id "$COMMAND_ID" \
-                --instance-id "$EC2_INSTANCE_ID"
+                --instance-id "$INSTANCE_ID"
               exit 1
             fi
 
             sleep 10
           done
 
-          echo "Deployment timed out."
+          echo "Deployment timed out"
           exit 1
