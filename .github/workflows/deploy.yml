@@ -18,7 +18,7 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Configure AWS
+      - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -31,31 +31,57 @@ jobs:
           echo "ECR_REGISTRY=$ACCOUNT_ID.dkr.ecr.ap-south-1.amazonaws.com" >> $GITHUB_ENV
 
           INSTANCE_ID=$(aws ec2 describe-instances \
+            --region ap-south-1 \
             --filters "Name=tag:Name,Values=NEXORA-Website-Server" \
                       "Name=instance-state-name,Values=running" \
             --query "Reservations[].Instances[].InstanceId" \
             --output text | awk '{print $1}')
 
           if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "None" ]; then
-            echo "EC2 instance not found"
+            echo "EC2 instance not found. Check EC2 tag and region."
             exit 1
           fi
 
           echo "EC2_INSTANCE_ID=$INSTANCE_ID" >> $GITHUB_ENV
+          echo "Found EC2: $INSTANCE_ID"
 
-      - name: Login to ECR
+      - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build and Push Docker Image
         run: |
-          IMAGE="$ECR_REGISTRY/nexora-website:${GITHUB_SHA}"
+          IMAGE="$ECR_REGISTRY/nexora-website:$GITHUB_SHA"
+
           docker build -t "$IMAGE" .
           docker push "$IMAGE"
+
           echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+
+      - name: Check EC2 SSM Status
+        run: |
+          for i in {1..30}; do
+            STATUS=$(aws ssm describe-instance-information \
+              --region ap-south-1 \
+              --filters "Key=InstanceIds,Values=$EC2_INSTANCE_ID" \
+              --query "InstanceInformationList[0].PingStatus" \
+              --output text)
+
+            echo "SSM Status: $STATUS"
+
+            if [ "$STATUS" = "Online" ]; then
+              exit 0
+            fi
+
+            sleep 10
+          done
+
+          echo "EC2 is not connected to SSM."
+          exit 1
 
       - name: Deploy to EC2
         run: |
           COMMAND_ID=$(aws ssm send-command \
+            --region ap-south-1 \
             --instance-ids "$EC2_INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
             --parameters "commands=[
@@ -68,6 +94,33 @@ jobs:
             --query "Command.CommandId" \
             --output text)
 
-          aws ssm wait command-executed \
-            --command-id "$COMMAND_ID" \
-            --instance-id "$EC2_INSTANCE_ID"
+          echo "Command ID: $COMMAND_ID"
+
+          for i in {1..30}; do
+            STATUS=$(aws ssm get-command-invocation \
+              --region ap-south-1 \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || true)
+
+            echo "Deployment Status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              echo "Website deployed successfully!"
+              exit 0
+            fi
+
+            if [[ "$STATUS" == "Failed" || "$STATUS" == "TimedOut" || "$STATUS" == "Cancelled" ]]; then
+              aws ssm get-command-invocation \
+                --region ap-south-1 \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$EC2_INSTANCE_ID"
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "Deployment timed out."
+          exit 1
