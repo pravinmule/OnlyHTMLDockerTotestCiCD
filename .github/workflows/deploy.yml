@@ -32,7 +32,7 @@ jobs:
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          
+          aws-region: ap-south-1
 
       # 3. Login to ECR
       - name: Login to Amazon ECR
@@ -80,7 +80,7 @@ jobs:
       # 6. Deploy image to EC2 through SSM
       - name: Deploy to EC2
         env:
-          AWS_REGION: ${{ secrets.AWS_REGION }}
+          AWS_REGION: ap-south-1
           EC2_INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
           ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
           IMAGE: ${{ steps.build-push.outputs.image }}
