@@ -28,6 +28,7 @@ jobs:
       - name: Find EC2 and ECR
         run: |
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
           echo "ECR_REGISTRY=$ACCOUNT_ID.dkr.ecr.ap-south-1.amazonaws.com" >> "$GITHUB_ENV"
 
           INSTANCE_ID=$(aws ec2 describe-instances \
@@ -51,8 +52,10 @@ jobs:
       - name: Build and Push Docker Image
         run: |
           IMAGE="$ECR_REGISTRY/nexora-website:$GITHUB_SHA"
+
           docker build -t "$IMAGE" .
           docker push "$IMAGE"
+
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
       - name: Check SSM Connection
@@ -67,16 +70,14 @@ jobs:
             echo "SSM Status: $STATUS"
 
             if [ "$STATUS" = "Online" ]; then
-              break
+              exit 0
             fi
 
             sleep 10
           done
 
-          if [ "$STATUS" != "Online" ]; then
-            echo "EC2 is not connected to SSM"
-            exit 1
-          fi
+          echo "EC2 is not connected to SSM"
+          exit 1
 
       - name: Deploy to EC2
         run: |
@@ -85,8 +86,7 @@ jobs:
             --arg image "$IMAGE" \
             '[
               "set -e",
-              "apt-get update -y",
-              "apt-get install -y docker.io awscli",
+              "if command -v dnf >/dev/null 2>&1; then dnf install -y docker; elif command -v yum >/dev/null 2>&1; then yum install -y docker; else echo No supported package manager; exit 1; fi",
               "systemctl enable --now docker",
               ("aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin " + $registry),
               ("docker pull " + $image),
