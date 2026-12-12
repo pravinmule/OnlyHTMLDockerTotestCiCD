@@ -251,3 +251,7 @@ output "ecr_repository_url" {
 output "ecr_registry" {
   value = split("/", aws_ecr_repository.nexora.repository_url)[0]
 }
+
+output "ec2_instance_id" {
+  value = aws_instance.web.id
+}
